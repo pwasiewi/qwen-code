@@ -29,6 +29,7 @@ import {
 } from './constants.js';
 import { logProtocolTagSanitized } from '../../telemetry/loggers.js';
 import { setToolCallPreparations } from '../tool-call-preparation.js';
+import { InvalidStreamError } from '../invalid-stream-error.js';
 
 // Mock dependencies
 vi.mock('./converter.js', () => ({
@@ -2420,6 +2421,44 @@ describe('ContentGenerationPipeline', () => {
           // consume stream
         }
       }).rejects.toThrow('connect ECONNREFUSED <redacted>@proxy.local:8080');
+
+      expect(mockErrorHandler.handle).not.toHaveBeenCalled();
+    });
+
+    it('converts a provider chat-format parse failure into a retryable InvalidStreamError', async () => {
+      const request: GenerateContentParameters = {
+        model: 'test-model',
+        contents: [{ parts: [{ text: 'Hello' }], role: 'user' }],
+      };
+      const mockStream = {
+        // eslint-disable-next-line require-yield
+        async *[Symbol.asyncIterator]() {
+          throw new Error(
+            'The model produced output that does not match the expected peg-native format',
+          );
+        },
+      };
+
+      (mockConverter.convertGeminiRequestToOpenAI as Mock).mockReturnValue([]);
+      (mockClient.chat.completions.create as Mock).mockResolvedValue(
+        mockStream,
+      );
+
+      const resultGenerator = await pipeline.executeStream(
+        request,
+        'prompt-id',
+      );
+
+      let thrown: unknown;
+      try {
+        for await (const _ of resultGenerator) {
+          // consume stream
+        }
+      } catch (e) {
+        thrown = e;
+      }
+      expect(thrown).toBeInstanceOf(InvalidStreamError);
+      expect((thrown as InvalidStreamError).type).toBe('CHAT_FORMAT_PARSE');
 
       expect(mockErrorHandler.handle).not.toHaveBeenCalled();
     });

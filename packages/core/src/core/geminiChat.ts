@@ -348,6 +348,12 @@ interface TryCompressOptions {
 const INVALID_STREAM_RETRY_CONFIG = {
   transientMaxRetries: 4,
   protocolTagLeakMaxRetries: 2,
+  // Provider-side chat-format parse failures (CHAT_FORMAT_PARSE) are pure
+  // sampling noise from small local models and can strike several times in
+  // a row, so they get a deeper budget (10 attempts total) and a shorter
+  // delay — regeneration on a local server is cheap and immediate.
+  chatFormatParseMaxRetries: 9,
+  chatFormatParseInitialDelayMs: 500,
   initialDelayMs: 2000,
 };
 
@@ -2216,8 +2222,11 @@ export class GeminiChat {
         let rateLimitRetryCount = 0;
         let transientInvalidStreamRetryCount = 0;
         let protocolTagLeakRetryCount = 0;
+        let chatFormatParseRetryCount = 0;
         const totalInvalidStreamRetryCount = () =>
-          transientInvalidStreamRetryCount + protocolTagLeakRetryCount;
+          transientInvalidStreamRetryCount +
+          protocolTagLeakRetryCount +
+          chatFormatParseRetryCount;
         let transportStreamRetryCount = 0;
         let reactiveCompressionAttempted = false;
         let suppressNextRetryEvent = false;
@@ -2498,11 +2507,15 @@ export class GeminiChat {
             const maxInvalidStreamRetries =
               isInvalidStreamError && error.type === 'PROTOCOL_TAG_LEAK'
                 ? INVALID_STREAM_RETRY_CONFIG.protocolTagLeakMaxRetries
-                : INVALID_STREAM_RETRY_CONFIG.transientMaxRetries;
+                : isInvalidStreamError && error.type === 'CHAT_FORMAT_PARSE'
+                  ? INVALID_STREAM_RETRY_CONFIG.chatFormatParseMaxRetries
+                  : INVALID_STREAM_RETRY_CONFIG.transientMaxRetries;
             const invalidStreamRetryCount =
               isInvalidStreamError && error.type === 'PROTOCOL_TAG_LEAK'
                 ? protocolTagLeakRetryCount
-                : transientInvalidStreamRetryCount;
+                : isInvalidStreamError && error.type === 'CHAT_FORMAT_PARSE'
+                  ? chatFormatParseRetryCount
+                  : transientInvalidStreamRetryCount;
             if (
               isInvalidStreamError &&
               invalidStreamRetryCount < maxInvalidStreamRetries
@@ -2511,11 +2524,15 @@ export class GeminiChat {
               const nextInvalidStreamRetryCount = invalidStreamRetryCount + 1;
               if (error.type === 'PROTOCOL_TAG_LEAK') {
                 protocolTagLeakRetryCount = nextInvalidStreamRetryCount;
+              } else if (error.type === 'CHAT_FORMAT_PARSE') {
+                chatFormatParseRetryCount = nextInvalidStreamRetryCount;
               } else {
                 transientInvalidStreamRetryCount = nextInvalidStreamRetryCount;
               }
               const delayMs =
-                INVALID_STREAM_RETRY_CONFIG.initialDelayMs *
+                (error.type === 'CHAT_FORMAT_PARSE'
+                  ? INVALID_STREAM_RETRY_CONFIG.chatFormatParseInitialDelayMs
+                  : INVALID_STREAM_RETRY_CONFIG.initialDelayMs) *
                 nextInvalidStreamRetryCount;
               debugLogger.warn(
                 `Invalid stream [${(error as InvalidStreamError).type}] ` +
@@ -2600,6 +2617,7 @@ export class GeminiChat {
         ): AsyncGenerator<InvalidStreamRetryEvent> {
           let transientRetryCount = 0;
           let protocolTagLeakRetryCount = 0;
+          let chatFormatParseRetryCount = 0;
           for (;;) {
             const attemptState = buildAttempt();
             try {
@@ -2620,11 +2638,15 @@ export class GeminiChat {
               const maxContinuationRetries =
                 error.type === 'PROTOCOL_TAG_LEAK'
                   ? INVALID_STREAM_RETRY_CONFIG.protocolTagLeakMaxRetries
-                  : INVALID_STREAM_RETRY_CONFIG.transientMaxRetries;
+                  : error.type === 'CHAT_FORMAT_PARSE'
+                    ? INVALID_STREAM_RETRY_CONFIG.chatFormatParseMaxRetries
+                    : INVALID_STREAM_RETRY_CONFIG.transientMaxRetries;
               const continuationRetryCount =
                 error.type === 'PROTOCOL_TAG_LEAK'
                   ? protocolTagLeakRetryCount
-                  : transientRetryCount;
+                  : error.type === 'CHAT_FORMAT_PARSE'
+                    ? chatFormatParseRetryCount
+                    : transientRetryCount;
               if (continuationRetryCount >= maxContinuationRetries) {
                 throw error;
               }
@@ -2632,11 +2654,15 @@ export class GeminiChat {
               const nextContinuationRetryCount = continuationRetryCount + 1;
               if (error.type === 'PROTOCOL_TAG_LEAK') {
                 protocolTagLeakRetryCount = nextContinuationRetryCount;
+              } else if (error.type === 'CHAT_FORMAT_PARSE') {
+                chatFormatParseRetryCount = nextContinuationRetryCount;
               } else {
                 transientRetryCount = nextContinuationRetryCount;
               }
               const delayMs =
-                INVALID_STREAM_RETRY_CONFIG.initialDelayMs *
+                (error.type === 'CHAT_FORMAT_PARSE'
+                  ? INVALID_STREAM_RETRY_CONFIG.chatFormatParseInitialDelayMs
+                  : INVALID_STREAM_RETRY_CONFIG.initialDelayMs) *
                 nextContinuationRetryCount;
               debugLogger.warn(
                 `Invalid stream [${error.type}] during output continuation ` +

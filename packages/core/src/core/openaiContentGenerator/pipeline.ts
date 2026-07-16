@@ -28,7 +28,10 @@ import {
 } from './constants.js';
 import { createDebugLogger } from '../../utils/debugLogger.js';
 import { getToolCallPreparations } from '../tool-call-preparation.js';
-import { InvalidStreamError } from '../invalid-stream-error.js';
+import {
+  InvalidStreamError,
+  isProviderChatFormatParseError,
+} from '../invalid-stream-error.js';
 import { logProtocolTagSanitized } from '../../telemetry/loggers.js';
 import { ProtocolTagSanitizedEvent } from '../../telemetry/types.js';
 
@@ -656,6 +659,17 @@ export class ContentGenerationPipeline {
       // the caller's retry logic (e.g., TPM throttling retry in sendMessageStream)
       if (error instanceof StreamContentError) {
         throw redactProxyError(error);
+      }
+
+      // Provider-side chat-format parse failure (llama.cpp: "The model
+      // produced output that does not match the expected peg-native
+      // format"). Map it onto the invalid-stream retry path so
+      // sendMessageStream regenerates the turn instead of failing it.
+      if (isProviderChatFormatParseError(error)) {
+        throw new InvalidStreamError(
+          error instanceof Error ? error.message : String(error),
+          'CHAT_FORMAT_PARSE',
+        );
       }
 
       if (
