@@ -5026,6 +5026,75 @@ describe('createAcpSessionBridge', () => {
       await bridge.shutdown();
     });
 
+    it('automatically retries peg-native format output errors up to success', async () => {
+      let calls = 0;
+      const handle = makeChannel({
+        promptImpl: () => {
+          calls += 1;
+          if (calls <= 5) {
+            throw new Error(
+              'model produced output that does not match the expected peg-native format',
+            );
+          }
+          return { stopReason: 'end_turn' };
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+
+      await bridge.sendPrompt(session.sessionId, {
+        sessionId: session.sessionId,
+        prompt: [{ type: 'text', text: 'retry malformed output' }],
+      });
+
+      expect(calls).toBe(6);
+      expect(handle.agent.promptCalls).toHaveLength(6);
+      expect(handle.agent.promptCalls[0]?._meta?.['qwen.daemon.retry']).toBe(
+        undefined,
+      );
+      for (const call of handle.agent.promptCalls.slice(1)) {
+        expect(call._meta).toHaveProperty('qwen.daemon.retry', true);
+      }
+
+      await bridge.shutdown();
+    });
+
+    it('publishes turn_error after exhausting peg-native format retries', async () => {
+      const message =
+        'model produced output that does not match the expected peg-native format';
+      const handle = makeChannel({
+        promptImpl: () => {
+          throw new Error(message);
+        },
+      });
+      const bridge = makeBridge({ channelFactory: async () => handle.channel });
+      const session = await bridge.spawnOrAttach({ workspaceCwd: WS_A });
+      const abort = new AbortController();
+      const iter = bridge.subscribeEvents(session.sessionId, {
+        signal: abort.signal,
+      });
+      const turnError = (async () => {
+        for await (const event of iter) {
+          if (event.type === 'turn_error') return event;
+        }
+        throw new Error('turn_error was not published');
+      })();
+
+      await expect(
+        bridge.sendPrompt(session.sessionId, {
+          sessionId: session.sessionId,
+          prompt: [{ type: 'text', text: 'always malformed output' }],
+        }),
+      ).rejects.toThrow();
+
+      expect(handle.agent.promptCalls).toHaveLength(10);
+      const event = await turnError;
+      expect(event.data).toMatchObject({ message });
+
+      abort.abort();
+      await bridge.shutdown();
+    });
+
     it('adds structured errorKind when a turn ends with terminated', async () => {
       const handle = makeChannel({
         promptImpl: () => {

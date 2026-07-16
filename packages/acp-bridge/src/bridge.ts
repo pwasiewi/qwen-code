@@ -1101,12 +1101,21 @@ const MCP_RESTART_TIMEOUT_MS = 300_000;
 const WORKSPACE_MEMORY_REMEMBER_TIMEOUT_MS = 300_000;
 const MCP_OAUTH_TIMEOUT_MS = 600_000;
 const DAEMON_RETRY_META_KEY = 'qwen.daemon.retry';
+const MAX_PEG_NATIVE_FORMAT_RETRY_ATTEMPTS = 10;
 // Trusted continuation marker. `sendPrompt` strips it from every caller and
 // re-arms it only for the trusted `continueSession` dispatch (the `isContinue`
 // flag), so an external `POST /session/:id/prompt` can never smuggle it in to
 // trigger a continuation that skips `continueLastTurn()`'s accept/reject
 // pre-check. Mirrors how `DAEMON_RETRY_META_KEY` is stripped and re-armed.
 const DAEMON_CONTINUE_META_KEY = 'qwen.daemon.continueLastTurn';
+
+function isPegNativeFormatErrorMessage(message: string): boolean {
+  const normalized = message.toLowerCase();
+  return (
+    normalized.includes('peg-native format') &&
+    normalized.includes('does not match')
+  );
+}
 /**
  * Backstop timeout for `qwen/control/session/recap`. The underlying
  * side-query is single-attempt with `maxOutputTokens: 300`, so a
@@ -4811,9 +4820,54 @@ export function createAcpSessionBridge(opts: BridgeOptions): AcpSessionBridge {
                   }
                   throw echoErr;
                 }
-                const promptPromise = entry.connection
-                  .prompt(promptRequest)
-                  .finally(() => {
+                // Always wire `pendingAbort.signal` (not the caller's
+                // `signal` directly) so that `removePendingPrompt` can
+                // trigger the cancel path on running prompts too.
+                const abortSignal = pendingAbort.signal;
+                const promptPromise = (async () => {
+                  try {
+                    for (
+                      let attempt = 1;
+                      attempt <= MAX_PEG_NATIVE_FORMAT_RETRY_ATTEMPTS;
+                      attempt += 1
+                    ) {
+                      const attemptRequest =
+                        attempt === 1
+                          ? promptRequest
+                          : ({
+                              ...promptRequest,
+                              _meta: {
+                                ...(promptRequest._meta &&
+                                typeof promptRequest._meta === 'object'
+                                  ? promptRequest._meta
+                                  : {}),
+                                [DAEMON_RETRY_META_KEY]: true,
+                              },
+                            } as PromptRequest);
+                      try {
+                        return await Promise.race([
+                          entry.connection.prompt(attemptRequest),
+                          getTransportClosedReject(entry),
+                        ]);
+                      } catch (err) {
+                        const message = extractErrorMessage(err);
+                        if (
+                          attempt < MAX_PEG_NATIVE_FORMAT_RETRY_ATTEMPTS &&
+                          !abortSignal.aborted &&
+                          isPegNativeFormatErrorMessage(message)
+                        ) {
+                          writeStderrLine(
+                            `sendPrompt: retrying peg-native output format error ` +
+                              `for session ${sessionId} ` +
+                              `(attempt ${attempt + 1}/${MAX_PEG_NATIVE_FORMAT_RETRY_ATTEMPTS})`,
+                          );
+                          continue;
+                        }
+                        throw err;
+                      }
+                    }
+                    throw new Error('unreachable peg-native retry loop exit');
+                  } finally {
                     if (entry.promptActive) {
                       entry.promptActive = false;
                       activePromptCounter--;
@@ -4835,7 +4889,8 @@ export function createAcpSessionBridge(opts: BridgeOptions): AcpSessionBridge {
                         );
                       });
                     }
-                  });
+                  }
+                })();
 
                 // Race against channel termination: if the underlying transport
                 // dies (child crashed, stream torn down) WHILE the prompt is in
@@ -4854,10 +4909,7 @@ export function createAcpSessionBridge(opts: BridgeOptions): AcpSessionBridge {
                 // wall clock (e.g. `--prompt-deadline 30m`) into this race so
                 // a wedged agent can't slow-leak prompt promises. Tracked
                 // as a follow-up.
-                const racedPromise = Promise.race([
-                  promptPromise,
-                  getTransportClosedReject(entry),
-                ]);
+                const racedPromise = promptPromise;
 
                 // The user echo (`echoPromptToSessionBus`) was already published
                 // BEFORE the forward. If the forward itself fails (transport died,
@@ -4900,10 +4952,6 @@ export function createAcpSessionBridge(opts: BridgeOptions): AcpSessionBridge {
                   )
                   .catch(() => {});
 
-                // Always wire `pendingAbort.signal` (not the caller's
-                // `signal` directly) so that `removePendingPrompt` can
-                // trigger the cancel path on running prompts too.
-                const abortSignal = pendingAbort.signal;
                 const onAbort = () => {
                   broadcastPromptCancelledOnce(
                     entry,
